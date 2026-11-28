@@ -1,0 +1,95 @@
+# ditty
+
+A personal CLI that **chats a song into existence**, then generates it with Google Lyria.
+
+Talk through the story — a person, family, occasion, place, any genre — until the brief feels right. Preview cheap 30s clips, tweak via chat, then generate a full sung track.
+
+```text
+you> a folk song for my sister's 40th — she restored a red bike all summer
+ditty> …drafts lyrics and style…
+you> /preview
+you> make the chorus brighter, mention the basket of sunflowers
+you> /preview
+you> /full
+```
+
+## Setup
+
+Requires Python 3.12+ and a [Gemini API key](https://aistudio.google.com/apikey) on a **paid** tier. Chat can work on free tier; **Lyria music gen has 0 free-tier quota** — enable billing or `/preview` / `/full` will 429.
+
+```bash
+cd ditty
+uv sync
+
+cp .env.example .env
+# edit .env and set GEMINI_API_KEY=...
+```
+
+## Usage
+
+```bash
+uv run ditty
+# slow chat / retries? see timing + token counts:
+uv run ditty --debug
+
+# resume a saved session (progress, intent, lyrics, spend):
+uv run ditty --latest
+uv run ditty --brief output/<session>/session.json
+```
+
+During discovery you’ll see **First pass: N/5** as topics fill in (subject, anecdotes, setting, genre, vocal).
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| *(free text)* | Chat with the song coach; updates the brief when ready |
+| `/brief` | Show the current title, style, vocals, lyrics |
+| `/progress` | Show first-pass N/5 progress + song intent |
+| `/save` | Persist session now (progress, brief, cost, chat) |
+| `/preview` | ~30s Lyria clip (**$0.04**) — use this to iterate |
+| `/full` | Full Lyria Pro song (**$0.08**) |
+| `/play` | Replay the last audio (`afplay` on macOS) |
+| `/cost` | Session spend so far |
+| `/quit` | Exit |
+
+Sessions auto-save to `output/<session>/session.json` and `output/latest-session.json` (plus `brief.json` when ready). Resume restores progress, intent, lyrics, chat context, and cumulative spend. Generations add versioned audio in the same folder. `output/` is gitignored.
+
+## Cost
+
+Approximate paid-tier rates baked into the session total:
+
+- Chat (`gemini-3.8-flash`): usage tokens × published Flash prices
+- Preview (`lyria-3-clip-preview`): **$0.04** each
+- Full (`lyria-3-pro-preview`): **$0.08** each
+
+The status line after each turn shows `Session: $X (chat $Y · music $Z)`.
+
+## Safety / public repo
+
+- Never commit `.env` — only `.env.example` is tracked
+- `output/` is gitignored (audio + briefs stay local)
+
+## Policy & compliance
+
+ditty is a thin client for the [Gemini API](https://ai.google.dev/gemini-api/terms) and [Lyria](https://ai.google.dev/gemini-api/docs/music-generation). Operators must follow Google’s [Generative AI Prohibited Use Policy](https://policies.google.com/terms/generative-ai/use-policy).
+
+**Users** can name artists as inspiration (“sounds like Take That”). **ditty** translates that into genre/instrument/vocal traits and keeps real artist names out of Lyria prompts so generation stays policy-safe.
+
+| Requirement | Who | How |
+|---|---|---|
+| 18+ / not directed at minors | User notice | Startup reminder |
+| Artist inspiration vs voice clone | Client | Coach accepts names in chat; strips them from SongBrief JSON sent to Lyria |
+| No copyrighted lyrics | Client + API | Coach instructions + Lyria filters |
+| Do not bypass safety filters | Client | No jailbreak features |
+| Do not misrepresent AI provenance | User notice | Startup + post-generation reminder; SynthID left intact |
+| Privacy / consent for songs about others | User | Startup reminder |
+| Paid vs unpaid data use | Operator | Lyria needs paid tier; paid Gemini does not train on prompts |
+
+This is not legal advice. Terms change — check Google’s docs before shipping widely.
+
+## v2 ideas
+
+- Optional “sing in my voice” via a second backend (not supported by Lyria today; would need verified consent audio)
+- Vertex AI instead of AI Studio keys
+- Image → mood board → song
