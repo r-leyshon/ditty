@@ -55,10 +55,13 @@ During discovery you’ll see **First pass: N/5** as topics fill in (subject, an
 |---|---|
 | *(free text)* | Chat with the song coach; updates the brief when ready |
 | `/brief` | Show the current title, style, vocals, lyrics |
+| `/lyrics` | Show the current lyrics only |
 | `/progress` | Show first-pass N/5 progress + song intent |
 | `/save` | Persist session now (progress, brief, cost, chat) |
 | `/preview` | ~30s Lyria clip (**$0.04**) — use this to iterate |
 | `/full` | Full Lyria Pro song (**$0.08**) |
+
+If Lyria refuses a prompt (`prohibited_content`), ditty feeds the opaque error + prompt back into the coach, revises the brief (keeping personal names/places), and retries once automatically.
 | `/play` | Replay the last audio (`afplay` on macOS) |
 | `/cost` | Session spend so far |
 | `/quit` | Exit |

@@ -15,7 +15,7 @@ from ditty import config
 from ditty.brief import SongBrief
 from ditty.chat import SongCoach, history_to_dicts
 from ditty.cost import SessionCost
-from ditty.music import generate
+from ditty.music import LyriaBlockedError, generate
 from ditty.session import (
     CostSnapshot,
     DiscoveryProgress,
@@ -37,6 +37,7 @@ console = Console()
 COMMANDS_HELP = """\
 [bold]/commands[/bold]
   /brief     Show the current song brief
+  /lyrics    Show the current lyrics only
   /progress  Show first-pass question progress + intent
   /save      Persist the session (brief, progress, cost)
   /preview   Generate a ~30s Lyria clip ($0.04)
@@ -100,6 +101,69 @@ def _ensure_brief_ready(brief: SongBrief | None) -> SongBrief:
             "title, and style — then try again. Use /brief to inspect."
         )
     return brief
+
+
+def _apply_coach_turn(
+    turn,
+    *,
+    brief: SongBrief | None,
+    coach: SongCoach,
+    cost: SessionCost,
+    debug: bool,
+) -> SongBrief | None:
+    if turn.brief is not None:
+        brief = turn.brief
+        status = "ready for /preview" if brief.is_ready() else "still drafting"
+        console.print(f"[dim]Brief updated ({status}).[/dim]")
+    _print_assistant(turn.display_text)
+    _print_progress(coach.progress)
+    if turn.brief is not None:
+        console.print(
+            Panel(turn.brief.display(), title="song brief", border_style="blue")
+        )
+    if debug:
+        console.print(
+            f"[dim]debug> turn {turn.elapsed_s:.2f}s · model={turn.model} · "
+            f"in={turn.input_tokens} out={turn.output_tokens} "
+            f"thinking={turn.thinking_tokens}[/dim]"
+        )
+    _print_cost(cost)
+    return brief
+
+
+def _finish_generation(
+    result,
+    *,
+    cost: SessionCost,
+    coach: SongCoach,
+    preview: bool,
+) -> Path:
+    if preview:
+        cost.add_clip()
+    else:
+        cost.add_full()
+    coach.progress.phase = "iterating"
+
+    audio_abs = result.audio_path.resolve()
+    brief_abs = result.brief_path.resolve()
+    console.print(Rule(f"{result.kind} ready"))
+    console.print(f"[green]Audio:[/green]  {audio_abs}")
+    console.print(f"[green]Brief:[/green]  {brief_abs}")
+    console.print(
+        "[dim]AI-generated audio (SynthID watermarked) — "
+        "do not present as solely human-made.[/dim]"
+    )
+    if result.lyrics_text:
+        console.print(
+            Panel(
+                result.lyrics_text[:2000],
+                title="lyria lyrics / structure",
+                border_style="dim",
+            )
+        )
+    _print_cost(cost)
+    _play_audio(result.audio_path)
+    return result.audio_path
 
 
 @app.callback()
@@ -316,6 +380,20 @@ def run_session(
                     console.print(f"[dim]On disk: {saved_session_path}[/dim]")
             continue
 
+        if lowered in {"/lyrics", "/lyric"}:
+            if brief is None or not brief.lyrics.strip():
+                console.print("[yellow]No lyrics yet — keep chatting.[/yellow]")
+            else:
+                title = brief.title.strip() or "current lyrics"
+                console.print(
+                    Panel(
+                        brief.lyrics.strip(),
+                        title=title,
+                        border_style="blue",
+                    )
+                )
+            continue
+
         if lowered == "/save":
             _autosave(force=True)
             continue
@@ -350,37 +428,74 @@ def run_session(
             try:
                 with console.status(f"[cyan]Calling Lyria for {label}…[/cyan]"):
                     result = generate(client, ready, session_dir, preview=preview)
+            except LyriaBlockedError as exc:
+                console.print(f"[red]Generation blocked:[/red] {exc}")
+                console.print(
+                    "[yellow]Feeding the refusal back to the song coach "
+                    "to revise lyrics/style (keeping personal names & places)…[/yellow]"
+                )
+                with console.status(
+                    f"[cyan]Revising brief after Lyria block…[/cyan] "
+                    f"[dim]({coach.model})[/dim]"
+                ):
+                    turn = coach.revise_after_lyria_block(
+                        error=str(exc), prompt=exc.prompt
+                    )
+                brief = _apply_coach_turn(
+                    turn, brief=brief, coach=coach, cost=cost, debug=debug
+                )
+                _autosave(force=True)
+
+                if brief is None or not brief.is_ready():
+                    console.print(
+                        "[yellow]Brief needs another chat pass before retrying.[/yellow]"
+                    )
+                    continue
+
+                console.print(
+                    f"[cyan]Retrying {label}[/cyan] with the revised brief "
+                    f"(~${price:.2f})…"
+                )
+                try:
+                    with console.status(
+                        f"[cyan]Calling Lyria for {label} (retry)…[/cyan]"
+                    ):
+                        result = generate(
+                            client, brief, session_dir, preview=preview
+                        )
+                except LyriaBlockedError as retry_exc:
+                    console.print(f"[red]Still blocked:[/red] {retry_exc}")
+                    console.print(
+                        "[yellow]Coach will revise once more — "
+                        "then you can /preview when ready.[/yellow]"
+                    )
+                    with console.status(
+                        f"[cyan]Second revision after Lyria block…[/cyan] "
+                        f"[dim]({coach.model})[/dim]"
+                    ):
+                        turn = coach.revise_after_lyria_block(
+                            error=str(retry_exc), prompt=retry_exc.prompt
+                        )
+                    brief = _apply_coach_turn(
+                        turn, brief=brief, coach=coach, cost=cost, debug=debug
+                    )
+                    _autosave(force=True)
+                    console.print(
+                        "[dim]Run /preview or /full again when you're happy "
+                        "with the revised brief.[/dim]"
+                    )
+                    continue
+                except Exception as retry_exc:
+                    console.print(f"[red]Retry failed:[/red] {retry_exc}")
+                    continue
             except Exception as exc:
                 console.print(f"[red]Generation failed:[/red] {exc}")
                 continue
 
-            if preview:
-                cost.add_clip()
-            else:
-                cost.add_full()
-            coach.progress.phase = "iterating"
-            _autosave(force=True)
-
-            last_audio = result.audio_path
-            audio_abs = result.audio_path.resolve()
-            brief_abs = result.brief_path.resolve()
-            console.print(Rule(f"{result.kind} ready"))
-            console.print(f"[green]Audio:[/green]  {audio_abs}")
-            console.print(f"[green]Brief:[/green]  {brief_abs}")
-            console.print(
-                "[dim]AI-generated audio (SynthID watermarked) — "
-                "do not present as solely human-made.[/dim]"
+            last_audio = _finish_generation(
+                result, cost=cost, coach=coach, preview=preview
             )
-            if result.lyrics_text:
-                console.print(
-                    Panel(
-                        result.lyrics_text[:2000],
-                        title="lyria lyrics / structure",
-                        border_style="dim",
-                    )
-                )
-            _print_cost(cost)
-            _play_audio(result.audio_path)
+            _autosave(force=True)
             continue
 
         if user.startswith("/"):
@@ -393,23 +508,9 @@ def run_session(
             f"[cyan]Thinking…[/cyan] [dim]({coach.model})[/dim]"
         ):
             turn = coach.send(user)
-        if turn.brief is not None:
-            brief = turn.brief
-            status = "ready for /preview" if brief.is_ready() else "still drafting"
-            console.print(f"[dim]Brief updated ({status}).[/dim]")
-        _print_assistant(turn.display_text)
-        _print_progress(coach.progress)
-        if turn.brief is not None:
-            console.print(
-                Panel(turn.brief.display(), title="song brief", border_style="blue")
-            )
-        if debug:
-            console.print(
-                f"[dim]debug> turn {turn.elapsed_s:.2f}s · model={turn.model} · "
-                f"in={turn.input_tokens} out={turn.output_tokens} "
-                f"thinking={turn.thinking_tokens}[/dim]"
-            )
-        _print_cost(cost)
+        brief = _apply_coach_turn(
+            turn, brief=brief, coach=coach, cost=cost, debug=debug
+        )
         _autosave(force=True)
 
 
