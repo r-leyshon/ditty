@@ -211,6 +211,24 @@ class SongCoach:
             ),
         ]
 
+    def revise_after_lyria_block(self, *, error: str, prompt: str) -> ChatTurn:
+        """Ask the coach to revise the brief after an opaque Lyria refusal."""
+        message = (
+            "Lyria refused the last generation. The API error is opaque — it does "
+            "NOT say which words caused the block.\n\n"
+            f"Error: {error}\n\n"
+            "Exact prompt we sent:\n"
+            "----------\n"
+            f"{prompt}\n"
+            "----------\n\n"
+            "Revise the SongBrief now: paraphrase likely blockers (artists, "
+            "copyrighted titles, major franchises/games/brands) with minimal "
+            "wording changes. KEEP personal names, places, schools, and local "
+            "kids' team nicknames. Emit a full updated JSON brief plus a short "
+            "note of what you changed."
+        )
+        return self.send(message)
+
     def send(self, user_text: str) -> ChatTurn:
         self.history.append(
             types.Content(role="user", parts=[types.Part.from_text(text=user_text)])

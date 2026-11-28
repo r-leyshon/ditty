@@ -10,6 +10,14 @@ from ditty import config
 from ditty.brief import SongBrief, next_version_stem
 
 
+class LyriaBlockedError(RuntimeError):
+    """Lyria refused the prompt (opaque prohibited_content / sensitive words)."""
+
+    def __init__(self, message: str, *, prompt: str) -> None:
+        super().__init__(message)
+        self.prompt = prompt
+
+
 @dataclass
 class GenerationResult:
     audio_path: Path
@@ -83,21 +91,23 @@ def generate(
                 "check https://aistudio.google.com/docs/models for current model IDs."
             ) from exc
         if "prohibited_content" in lowered or "sensitive words" in lowered:
-            raise RuntimeError(
+            raise LyriaBlockedError(
                 "Lyria blocked the prompt (prohibited_content). "
+                "The API does not say which words tripped it. "
                 "Common triggers: artist/band names, copyrighted titles "
-                "(musicals/films/songs), or big game/brand names in the brief. "
-                "Chat to paraphrase those into generic wording "
-                "(e.g. 'school musical' not a show title), then /preview again."
+                "(musicals/films/songs), or big game/brand names.",
+                prompt=prompt,
             ) from exc
         raise
 
     audio_bytes, lyrics_text = _extract_audio_and_text(interaction)
 
     if not audio_bytes:
-        raise RuntimeError(
-            f"Lyria ({model}) returned no audio. "
-            "The prompt may have been blocked by safety filters — try revising the brief."
+        # Opaque empty audio can also be a soft safety filter
+        raise LyriaBlockedError(
+            f"Lyria ({model}) returned no audio — often a soft safety filter. "
+            "The API does not say which words tripped it.",
+            prompt=prompt,
         )
 
     stem = next_version_stem(session_dir, kind)
