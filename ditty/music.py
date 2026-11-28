@@ -85,9 +85,10 @@ def generate(
         if "prohibited_content" in lowered or "sensitive words" in lowered:
             raise RuntimeError(
                 "Lyria blocked the prompt (prohibited_content). "
-                "Usually a real artist/band name in genre_style or vocal — even "
-                "'in the style of X' fails. Chat to rewrite those fields with "
-                "instruments/mood/timbre only, then /preview again."
+                "Common triggers: artist/band names, copyrighted titles "
+                "(musicals/films/songs), or big game/brand names in the brief. "
+                "Chat to paraphrase those into generic wording "
+                "(e.g. 'school musical' not a show title), then /preview again."
             ) from exc
         raise
 
