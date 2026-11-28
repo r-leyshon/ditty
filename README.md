@@ -15,7 +15,17 @@ you> /full
 
 ## Setup
 
-Requires Python 3.12+ and a [Gemini API key](https://aistudio.google.com/apikey) on a **paid** tier. Chat can work on free tier; **Lyria music gen has 0 free-tier quota** — enable billing or `/preview` / `/full` will 429.
+Requires Python 3.12+ and a Gemini API key on a **paid** billing tier. Chat may work on free tier; **Lyria has 0 free-tier quota** — without billing, `/preview` / `/full` return 429.
+
+### Gemini API key (paid / Tier 1)
+
+1. Open [Google AI Studio → API keys](https://aistudio.google.com/api-keys) and create a key (or use an existing one).
+2. On the [Projects](https://aistudio.google.com/projects) page, find the project that owns that key.
+3. Under **Billing Tier**, click **Set up billing** and link a Google Cloud billing account.
+4. Complete setup (usually **prepay at least $5** / local equivalent) so the project leaves Free → **Tier 1**.
+5. Confirm the project shows a paid tier (not Free). See [Billing](https://aistudio.google.com/docs/billing) and [rate limits](https://ai.google.dev/gemini-api/docs/rate-limits).
+
+Same key works for chat + Lyria once that project is paid. Put it in `.env` as `GEMINI_API_KEY=...` (never commit `.env`).
 
 ```bash
 cd ditty
