@@ -16,42 +16,31 @@ you> /full
 ## How it works
 
 ```mermaid
-flowchart TD
-  U[You] --> CMD{Input}
+sequenceDiagram
+  actor You
+  participant Coach as gemini-3.6-flash<br/>(fallback 3.8)
+  participant Clip as lyria-3-clip-preview
+  participant Full as lyria-3-pro-preview
 
-  CMD -->|free text / tweak| Coach
-  CMD -->|/preview| Clip
-  CMD -->|/full| Full
+  You->>Coach: describe the song
+  Coach-->>You: SongBrief (lyrics + style)
 
-  subgraph gemini [Gemini chat]
-    Coach["Song coach<br/>gemini-3.6-flash<br/>(fallback: gemini-3.8-flash)"]
-    Revise["Revise brief<br/>same coach models"]
+  You->>Coach: tweak / refine
+  Coach-->>You: updated brief
+
+  You->>Clip: /preview
+  Clip-->>You: ~30s audio
+
+  opt Lyria refuses (prohibited_content)
+    Clip-->>Coach: opaque error
+    Coach-->>You: revised brief
+    You->>Clip: auto-retry once
+    Clip-->>You: ~30s audio
   end
 
-  Coach --> Brief[SongBrief<br/>title · style · vocals · lyrics]
-  Brief --> Ready{Ready?}
-  Ready -->|keep chatting| U
-  Ready -->|/preview or /full| CMD
-
-  subgraph lyria [Lyria music]
-    Clip["Clip preview<br/>lyria-3-clip-preview<br/>~30s · $0.04"]
-    Full["Full song<br/>lyria-3-pro-preview<br/>$0.08"]
-  end
-
-  Clip --> Out[Audio + optional lyrics]
-  Full --> Out
-  Out --> U
-
-  Clip -.->|prohibited_content| Blocked
-  Full -.->|prohibited_content| Blocked
-  Blocked[Opaque Lyria refusal] --> Revise
-  Revise --> Brief
-  Revise --> Retry[Auto-retry once]
-  Retry --> Clip
-  Retry --> Full
+  You->>Full: /full
+  Full-->>You: full song
 ```
-
-Chat always goes through the Gemini coach (builds and updates the brief). Music calls Lyria only on `/preview` or `/full`. If Lyria blocks a prompt, the coach revises the brief and ditty retries once automatically.
 
 ## Setup
 
