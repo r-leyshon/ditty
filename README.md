@@ -13,6 +13,46 @@ you> /preview
 you> /full
 ```
 
+## How it works
+
+```mermaid
+flowchart TD
+  U[You] --> CMD{Input}
+
+  CMD -->|free text / tweak| Coach
+  CMD -->|/preview| Clip
+  CMD -->|/full| Full
+
+  subgraph gemini [Gemini chat]
+    Coach["Song coach<br/>gemini-3.6-flash<br/>(fallback: gemini-3.8-flash)"]
+    Revise["Revise brief<br/>same coach models"]
+  end
+
+  Coach --> Brief[SongBrief<br/>title · style · vocals · lyrics]
+  Brief --> Ready{Ready?}
+  Ready -->|keep chatting| U
+  Ready -->|/preview or /full| CMD
+
+  subgraph lyria [Lyria music]
+    Clip["Clip preview<br/>lyria-3-clip-preview<br/>~30s · $0.04"]
+    Full["Full song<br/>lyria-3-pro-preview<br/>$0.08"]
+  end
+
+  Clip --> Out[Audio + optional lyrics]
+  Full --> Out
+  Out --> U
+
+  Clip -.->|prohibited_content| Blocked
+  Full -.->|prohibited_content| Blocked
+  Blocked[Opaque Lyria refusal] --> Revise
+  Revise --> Brief
+  Revise --> Retry[Auto-retry once]
+  Retry --> Clip
+  Retry --> Full
+```
+
+Chat always goes through the Gemini coach (builds and updates the brief). Music calls Lyria only on `/preview` or `/full`. If Lyria blocks a prompt, the coach revises the brief and ditty retries once automatically.
+
 ## Setup
 
 Requires Python 3.12+ and a Gemini API key on a **paid** billing tier. Chat may work on free tier; **Lyria has 0 free-tier quota** — without billing, `/preview` / `/full` return 429.
@@ -60,11 +100,11 @@ During discovery you’ll see **First pass: N/5** as topics fill in (subject, an
 | `/save` | Persist session now (progress, brief, cost, chat) |
 | `/preview` | ~30s Lyria clip (**$0.04**) — use this to iterate |
 | `/full` | Full Lyria Pro song (**$0.08**) |
-
-If Lyria refuses a prompt (`prohibited_content`), ditty feeds the opaque error + prompt back into the coach, revises the brief (keeping personal names/places), and retries once automatically.
 | `/play` | Replay the last audio (`afplay` on macOS) |
 | `/cost` | Session spend so far |
 | `/quit` | Exit |
+
+If Lyria refuses a prompt (`prohibited_content`), ditty feeds the opaque error + prompt back into the coach, revises the brief (keeping personal names/places), and retries once automatically.
 
 Sessions auto-save to `output/<session>/session.json` and `output/latest-session.json` (plus `brief.json` when ready). Resume restores progress, intent, lyrics, chat context, and cumulative spend. Generations add versioned audio in the same folder. `output/` is gitignored.
 
@@ -72,7 +112,7 @@ Sessions auto-save to `output/<session>/session.json` and `output/latest-session
 
 Approximate paid-tier rates baked into the session total:
 
-- Chat (`gemini-3.8-flash`): usage tokens × published Flash prices
+- Chat (`gemini-3.6-flash`, fallback `gemini-3.8-flash`): usage tokens × published Flash prices
 - Preview (`lyria-3-clip-preview`): **$0.04** each
 - Full (`lyria-3-pro-preview`): **$0.08** each
 
