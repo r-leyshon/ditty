@@ -1,0 +1,417 @@
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import typer
+from google import genai
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.panel import Panel
+from rich.rule import Rule
+
+from ditty import config
+from ditty.brief import SongBrief
+from ditty.chat import SongCoach, history_to_dicts
+from ditty.cost import SessionCost
+from ditty.music import generate
+from ditty.session import (
+    CostSnapshot,
+    DiscoveryProgress,
+    SessionState,
+    load_resume,
+    new_session_dir,
+    persist_session,
+    resolve_session_path,
+)
+
+app = typer.Typer(
+    add_completion=False,
+    invoke_without_command=True,
+    pretty_exceptions_show_locals=False,
+    help="ditty — chat a personal song into existence, then generate it with Lyria.",
+)
+console = Console()
+
+COMMANDS_HELP = """\
+[bold]/commands[/bold]
+  /brief     Show the current song brief
+  /progress  Show first-pass question progress + intent
+  /save      Persist the session (brief, progress, cost)
+  /preview   Generate a ~30s Lyria clip ($0.04)
+  /full      Generate a full Lyria song ($0.08)
+  /play      Play the last generated audio
+  /cost      Show session spend
+  /help      Show this help
+  /quit      Exit
+"""
+
+COMPLIANCE_NOTICE = """\
+[bold]A few notes[/bold]
+• 18+ — this tool isn’t for under-18s
+• Songs are [bold]AI-generated[/bold] (SynthID watermarked) — don’t pass them off as
+  purely human-made
+• Naming a vibe is welcome (“sounds like Take That”) — ditty will aim for that
+  style without cloning a real artist’s voice
+• If the song is about someone else, you’re responsible for their privacy / consent
+"""
+
+
+def _print_assistant(text: str) -> None:
+    console.print()
+    console.print(Panel(Markdown(text), title="ditty", border_style="cyan"))
+
+
+def _print_cost(cost: SessionCost) -> None:
+    console.print(f"[dim]{cost.summary_line()}[/dim]")
+
+
+def _print_progress(progress: DiscoveryProgress) -> None:
+    console.print(Panel(progress.line(), title="progress", border_style="green"))
+
+
+def _play_audio(path: Path) -> None:
+    if not path.exists():
+        console.print(f"[red]No audio file at {path}[/red]")
+        return
+
+    players = [
+        ["afplay", str(path)],
+        ["ffplay", "-nodisp", "-autoexit", str(path)],
+        ["mpg123", str(path)],
+    ]
+    for cmd in players:
+        if shutil.which(cmd[0]):
+            console.print(f"[green]Playing[/green] {path.name} via {cmd[0]}…")
+            subprocess.run(cmd, check=False)
+            return
+
+    console.print(
+        f"[yellow]Saved to {path}[/yellow] — no audio player found "
+        "(tried afplay, ffplay, mpg123). Open the file yourself."
+    )
+
+
+def _ensure_brief_ready(brief: SongBrief | None) -> SongBrief:
+    if brief is None or not brief.is_ready():
+        raise typer.BadParameter(
+            "No complete brief yet. Keep chatting until ditty drafts lyrics, "
+            "title, and style — then try again. Use /brief to inspect."
+        )
+    return brief
+
+
+@app.callback()
+def main(
+    debug: bool = typer.Option(
+        False,
+        "--debug",
+        "-d",
+        help="Log model, retries, timing, and token usage for each chat turn.",
+    ),
+    brief_path: Path | None = typer.Option(
+        None,
+        "--brief",
+        "-b",
+        exists=True,
+        dir_okay=False,
+        readable=True,
+        help="Resume from session.json or brief.json.",
+    ),
+    latest: bool = typer.Option(
+        False,
+        "--latest",
+        help="Resume from output/latest-session.json (falls back to latest-brief).",
+    ),
+) -> None:
+    """Start an interactive songwriting session."""
+    run_session(debug=debug, brief_path=brief_path, latest=latest)
+
+
+def run_session(
+    *,
+    debug: bool = False,
+    brief_path: Path | None = None,
+    latest: bool = False,
+) -> None:
+    api_key = config.require_api_key()
+    client = genai.Client(api_key=api_key)
+
+    def _debug(msg: str) -> None:
+        if debug:
+            console.print(f"[dim yellow]debug>[/dim yellow] {msg}")
+
+    cost = SessionCost()
+    coach = SongCoach(client, cost, debug=_debug)
+
+    brief: SongBrief | None = None
+    session_dir: Path | None = None
+    saved_session_path: Path | None = None
+    last_audio: Path | None = None
+    progress = DiscoveryProgress()
+
+    config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    console.print(
+        Panel.fit(
+            "[bold]ditty[/bold] — personal songs from a conversation\n"
+            "Chat about a person, family, occasion, or place.\n"
+            "When the brief is ready: [cyan]/preview[/cyan] → tweak → [cyan]/full[/cyan]",
+            border_style="magenta",
+        )
+    )
+    console.print(Panel(COMPLIANCE_NOTICE, title="policy", border_style="dim", expand=False))
+    if debug:
+        console.print(
+            f"[dim]debug mode on — primary={config.CHAT_MODEL} "
+            f"fallback={config.CHAT_FALLBACK_MODEL}[/dim]"
+        )
+    console.print(COMMANDS_HELP)
+
+    def _build_state() -> SessionState:
+        return SessionState(
+            progress=coach.progress,
+            brief=brief,
+            cost=CostSnapshot.from_cost(cost),
+            history=history_to_dicts(coach.history),
+            model=coach.model,
+        )
+
+    def _autosave(*, force: bool = False) -> None:
+        nonlocal session_dir, saved_session_path, progress
+        progress = coach.progress
+        # Save during discovery too (force), or whenever we have any progress/cost/brief.
+        if not force and brief is None and progress.answered == 0 and cost.chat_turns == 0:
+            return
+        state = _build_state()
+        session_path, _latest = persist_session(state, config.OUTPUT_DIR, session_dir)
+        session_dir = session_path.parent
+        saved_session_path = session_path
+        console.print(
+            f"[dim]Session saved → {session_path} "
+            f"(also latest-session.json)[/dim]"
+        )
+
+    resume_path = resolve_session_path(
+        brief_path, latest=latest, output_root=config.OUTPUT_DIR
+    )
+    if latest and resume_path is None:
+        console.print(
+            f"[red]No {config.OUTPUT_DIR / 'latest-session.json'} "
+            f"(or latest-brief.json) yet.[/red]"
+        )
+        raise typer.Exit(1)
+
+    if resume_path is not None:
+        try:
+            state = load_resume(resume_path)
+        except Exception as exc:
+            console.print(f"[red]Could not load session {resume_path}:[/red] {exc}")
+            raise typer.Exit(1) from None
+
+        brief = state.brief
+        progress = state.progress.clamp()
+        cost = state.cost.to_cost()
+        coach = SongCoach(client, cost, debug=_debug)
+        coach.model = state.model or config.CHAT_MODEL
+        coach.seed_from_session(
+            brief=brief, progress=progress, history=state.history
+        )
+
+        if resume_path.name.endswith(".json"):
+            session_dir = resume_path.parent if resume_path.parent != config.OUTPUT_DIR else None
+            if resume_path.name in {"latest-session.json", "latest-brief.json"}:
+                # Prefer the non-latest session folder if brief title exists
+                session_dir = None
+        saved_session_path = resume_path
+
+        console.print(f"[green]Resumed session from[/green] {resume_path}")
+        _print_progress(progress)
+        _print_cost(cost)
+        if brief is not None:
+            console.print(Panel(brief.display(), title="song brief", border_style="blue"))
+            if brief.is_ready():
+                console.print(
+                    "[dim]Ready for /preview or /full — or chat to tweak.[/dim]"
+                )
+            else:
+                console.print("[yellow]Brief incomplete — keep chatting.[/yellow]")
+        else:
+            console.print(
+                "[dim]No brief yet — continuing discovery from saved progress.[/dim]"
+            )
+        _autosave(force=True)
+    else:
+        session_dir = new_session_dir(config.OUTPUT_DIR)
+
+        with console.status("[cyan]Starting song coach…[/cyan]"):
+            try:
+                opening = coach.start()
+            except Exception as exc:
+                msg = str(exc)
+                if "503" in msg or "high demand" in msg.lower() or "UNAVAILABLE" in msg:
+                    console.print(
+                        "[yellow]Gemini is capacity-bound right now "
+                        f"(tried {config.CHAT_MODEL} → {config.CHAT_FALLBACK_MODEL}). "
+                        "Wait a few seconds and run `uv run ditty` again.[/yellow]"
+                    )
+                    raise typer.Exit(1) from None
+                raise
+        if opening.brief is not None:
+            brief = opening.brief
+        progress = coach.progress
+        _print_assistant(opening.display_text)
+        _print_progress(progress)
+        if debug:
+            console.print(
+                f"[dim]debug> turn {opening.elapsed_s:.2f}s · "
+                f"thinking={opening.thinking_tokens} tokens[/dim]"
+            )
+        _print_cost(cost)
+        _autosave(force=True)
+
+    while True:
+        try:
+            user = console.input("\n[bold green]you>[/bold green] ").strip()
+        except (EOFError, KeyboardInterrupt):
+            _autosave(force=True)
+            console.print("\n[dim]Bye — " + cost.summary_line() + "[/dim]")
+            raise typer.Exit(0) from None
+
+        if not user:
+            continue
+
+        lowered = user.lower()
+        if lowered in {"/quit", "/exit", "/q"}:
+            _autosave(force=True)
+            console.print(cost.detail())
+            if saved_session_path is not None:
+                console.print(
+                    f"[dim]Resume later with:[/dim] "
+                    f"uv run ditty --latest"
+                )
+            console.print("[dim]Bye![/dim]")
+            raise typer.Exit(0)
+
+        if lowered in {"/help", "/?"}:
+            console.print(COMMANDS_HELP)
+            continue
+
+        if lowered == "/cost":
+            console.print(cost.detail())
+            continue
+
+        if lowered == "/progress":
+            _print_progress(coach.progress)
+            continue
+
+        if lowered == "/brief":
+            if brief is None:
+                console.print("[yellow]No brief yet — keep chatting.[/yellow]")
+                _print_progress(coach.progress)
+            else:
+                console.print(Panel(brief.display(), title="song brief", border_style="blue"))
+                if saved_session_path is not None:
+                    console.print(f"[dim]On disk: {saved_session_path}[/dim]")
+            continue
+
+        if lowered == "/save":
+            _autosave(force=True)
+            continue
+
+        if lowered == "/play":
+            if last_audio is None:
+                console.print("[yellow]Nothing to play yet. Run /preview or /full first.[/yellow]")
+            else:
+                _play_audio(last_audio)
+            continue
+
+        if lowered in {"/preview", "/full"}:
+            try:
+                ready = _ensure_brief_ready(brief)
+            except typer.BadParameter as exc:
+                console.print(f"[red]{exc}[/red]")
+                continue
+
+            preview = lowered == "/preview"
+            label = "preview clip" if preview else "full song"
+            price = config.CLIP_PRICE if preview else config.FULL_PRICE
+
+            if session_dir is None:
+                session_dir = new_session_dir(config.OUTPUT_DIR, slug=ready.slug())
+            _autosave(force=True)
+
+            console.print(
+                f"[cyan]Generating {label}[/cyan] with "
+                f"{'Lyria clip' if preview else 'Lyria Pro'} "
+                f"(~${price:.2f})…"
+            )
+            try:
+                with console.status(f"[cyan]Calling Lyria for {label}…[/cyan]"):
+                    result = generate(client, ready, session_dir, preview=preview)
+            except Exception as exc:
+                console.print(f"[red]Generation failed:[/red] {exc}")
+                continue
+
+            if preview:
+                cost.add_clip()
+            else:
+                cost.add_full()
+            coach.progress.phase = "iterating"
+            _autosave(force=True)
+
+            last_audio = result.audio_path
+            audio_abs = result.audio_path.resolve()
+            brief_abs = result.brief_path.resolve()
+            console.print(Rule(f"{result.kind} ready"))
+            console.print(f"[green]Audio:[/green]  {audio_abs}")
+            console.print(f"[green]Brief:[/green]  {brief_abs}")
+            console.print(
+                "[dim]AI-generated audio (SynthID watermarked) — "
+                "do not present as solely human-made.[/dim]"
+            )
+            if result.lyrics_text:
+                console.print(
+                    Panel(
+                        result.lyrics_text[:2000],
+                        title="lyria lyrics / structure",
+                        border_style="dim",
+                    )
+                )
+            _print_cost(cost)
+            _play_audio(result.audio_path)
+            continue
+
+        if user.startswith("/"):
+            console.print(
+                f"[yellow]Unknown command {user!r}.[/yellow] Type /help for the list."
+            )
+            continue
+
+        with console.status(
+            f"[cyan]Thinking…[/cyan] [dim]({coach.model})[/dim]"
+        ):
+            turn = coach.send(user)
+        if turn.brief is not None:
+            brief = turn.brief
+            status = "ready for /preview" if brief.is_ready() else "still drafting"
+            console.print(f"[dim]Brief updated ({status}).[/dim]")
+        _print_assistant(turn.display_text)
+        _print_progress(coach.progress)
+        if turn.brief is not None:
+            console.print(
+                Panel(turn.brief.display(), title="song brief", border_style="blue")
+            )
+        if debug:
+            console.print(
+                f"[dim]debug> turn {turn.elapsed_s:.2f}s · model={turn.model} · "
+                f"in={turn.input_tokens} out={turn.output_tokens} "
+                f"thinking={turn.thinking_tokens}[/dim]"
+            )
+        _print_cost(cost)
+        _autosave(force=True)
+
+
+if __name__ == "__main__":
+    app()
