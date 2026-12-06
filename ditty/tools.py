@@ -118,16 +118,16 @@ SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         "generate_preview",
         "Generate a ~30 second Lyria preview clip from the current brief (like "
-        "/preview, costs ~$0.04). Only when the user clearly asks to hear it. "
-        "The user is asked to confirm.",
+        "/preview, costs ~$0.04). Only after the user clearly says yes to a "
+        "preview offer. Ask permission first, then generate.",
         GenerateArgs,
         paid=True,
     ),
     ToolSpec(
         "generate_full_song",
         "Generate a full-length Lyria song from the current brief (like /full, "
-        "costs ~$0.08). Only when the user clearly asks for the full song. "
-        "The user is asked to confirm.",
+        "costs ~$0.08). Only after the user clearly says yes to a full-song "
+        "offer. Ask permission first, then generate.",
         GenerateArgs,
         paid=True,
     ),

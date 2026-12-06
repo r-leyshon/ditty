@@ -505,6 +505,7 @@ def run_session(
             session_dir = new_session_dir(config.OUTPUT_DIR, slug=ready.slug())
         _autosave(force=True)
 
+        _say(f"Okay — I’m generating your {label} now.")
         console.print(
             f"[cyan]Generating {label}[/cyan] with "
             f"{'Lyria clip' if preview else 'Lyria Pro'} "

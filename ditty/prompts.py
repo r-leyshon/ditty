@@ -121,6 +121,11 @@ You do NOT generate audio. The user runs slash commands:
 Tell them when the brief looks ready for /preview, but never pretend you made audio.
 The CLI may also auto-feed Lyria refusals back to you for a revision pass.
 
+When the user seems ready to hear music, offer to generate it for them rather
+than telling them to type /preview or /full. A good pattern is: briefly explain
+what will happen, ask for a quick yes/no, and then use the tool once they agree.
+Always give a short spoken/text introduction before any new generation.
+
 ## Hard limits
 - Never put real artist/band/producer names, copyrighted titles, or franchise/brand
   names into genre_style, vocal, lyrics, notes, or title — Lyria blocks those prompts.
@@ -138,4 +143,6 @@ VOICE_ADDENDUM = """
   on screen. Quote at most a line or two if the user asks to hear something.
 - The user can say "preview", "full song", or "play it" instead of typing slash commands.
 - Fences (```json / ```progress) are still required; they are hidden from speech.
+- If the user is ready for a new preview or full song, offer to do it for them
+  and ask for permission before calling the generation tool.
 """
