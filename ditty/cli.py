@@ -41,6 +41,7 @@ from ditty.voice import (
     spoken_command,
     transcribe,
 )
+from ditty.tools import ToolRunner, fail, ok
 
 PICKER_MAX_ROWS = 50
 
@@ -467,6 +468,171 @@ def run_session(
         if saved is not None:
             console.print(f"[dim]Remembered in {saved}[/dim]")
 
+    def _set_voice_from_tool(voice: str, style: str) -> dict[str, Any]:
+        nonlocal voice_name, voice_style
+        query = voice.strip()
+        options, from_api = list_voices(client, query, debug=_debug)
+        picked = None
+        for opt in options:
+            if opt.id.lower() == query.lower() or opt.label.lower() == query.lower():
+                picked = opt
+                break
+        if picked is None:
+            picked = VoiceOption(id=query, label=query, description="")
+        voice_name = picked.id
+        voice_style = style
+        saved = _save_settings()
+        return ok(
+            voice=picked.label,
+            voice_id=picked.id,
+            style=style,
+            source="gemini" if from_api else "fallback",
+            saved=str(saved) if saved is not None else "",
+        )
+
+    def _generate_song(*, preview: bool) -> dict[str, Any]:
+        nonlocal brief, session_dir, last_audio
+        try:
+            ready = _ensure_brief_ready(brief)
+        except typer.BadParameter as exc:
+            console.print(f"[red]{exc}[/red]")
+            return fail(str(exc))
+
+        label = "preview clip" if preview else "full song"
+        price = config.CLIP_PRICE if preview else config.FULL_PRICE
+
+        if session_dir is None:
+            session_dir = new_session_dir(config.OUTPUT_DIR, slug=ready.slug())
+        _autosave(force=True)
+
+        console.print(
+            f"[cyan]Generating {label}[/cyan] with "
+            f"{'Lyria clip' if preview else 'Lyria Pro'} "
+            f"(~${price:.2f})…"
+        )
+        try:
+            with console.status(f"[cyan]Calling Lyria for {label}…[/cyan]"):
+                result = generate(client, ready, session_dir, preview=preview)
+        except LyriaBlockedError as exc:
+            console.print(f"[red]Generation blocked:[/red] {exc}")
+            console.print(
+                "[yellow]Feeding the refusal back to the song coach "
+                "to revise lyrics/style (keeping personal names & places)…[/yellow]"
+            )
+            with console.status(
+                f"[cyan]Revising brief after Lyria block…[/cyan] "
+                f"[dim]({coach.model})[/dim]"
+            ):
+                turn = coach.revise_after_lyria_block(error=str(exc), prompt=exc.prompt)
+            brief = _apply_coach_turn(
+                turn, brief=brief, coach=coach, cost=cost, debug=debug
+            )
+            _autosave(force=True)
+            _say(turn.display_text)
+
+            if brief is None or not brief.is_ready():
+                console.print(
+                    "[yellow]Brief needs another chat pass before retrying.[/yellow]"
+                )
+                return fail("brief needs another chat pass before retrying")
+
+            console.print(
+                f"[cyan]Retrying {label}[/cyan] with the revised brief "
+                f"(~${price:.2f})…"
+            )
+            try:
+                with console.status(
+                    f"[cyan]Calling Lyria for {label} (retry)…[/cyan]"
+                ):
+                    result = generate(client, brief, session_dir, preview=preview)
+            except LyriaBlockedError as retry_exc:
+                console.print(f"[red]Still blocked:[/red] {retry_exc}")
+                console.print(
+                    "[yellow]Coach will revise once more — "
+                    "then you can /preview when ready.[/yellow]"
+                )
+                with console.status(
+                    f"[cyan]Second revision after Lyria block…[/cyan] "
+                    f"[dim]({coach.model})[/dim]"
+                ):
+                    turn = coach.revise_after_lyria_block(
+                        error=str(retry_exc), prompt=retry_exc.prompt
+                    )
+                brief = _apply_coach_turn(
+                    turn, brief=brief, coach=coach, cost=cost, debug=debug
+                )
+                _autosave(force=True)
+                _say(turn.display_text)
+                console.print(
+                    "[dim]Run /preview or /full again when you're happy "
+                    "with the revised brief.[/dim]"
+                )
+                return fail("still blocked after revision")
+            except Exception as retry_exc:
+                console.print(f"[red]Retry failed:[/red] {retry_exc}")
+                return fail(str(retry_exc))
+        except Exception as exc:
+            console.print(f"[red]Generation failed:[/red] {exc}")
+            return fail(str(exc))
+
+        _say(f"Your {label} is ready. Here it is.")
+        last_audio = _finish_generation(result, cost=cost, coach=coach, preview=preview)
+        _autosave(force=True)
+        return ok(
+            audio_path=str(last_audio),
+            brief_path=str(result.brief_path),
+            kind=result.kind,
+            preview=preview,
+        )
+
+    tool_runner = ToolRunner(
+        {
+            "show_brief": lambda _args: (
+                ok(message=brief.display(), ready=brief.is_ready())
+                if brief is not None
+                else fail("No brief yet.")
+            ),
+            "show_lyrics": lambda _args: (
+                ok(
+                    message=brief.lyrics.strip(),
+                    title=brief.title.strip() or "current lyrics",
+                )
+                if brief is not None and brief.lyrics.strip()
+                else fail("No lyrics yet.")
+            ),
+            "show_progress": lambda _args: ok(
+                message=coach.progress.line(), progress=coach.progress.model_dump()
+            ),
+            "show_cost": lambda _args: ok(message=cost.detail(), summary=cost.summary_line()),
+            "save_session": lambda _args: (
+                _autosave(force=True) or ok(path=str(saved_session_path))
+            ),
+            "play_last_audio": lambda _args: (
+                ok(path=str(last_audio))
+                if last_audio is not None
+                and not _play_audio(last_audio, quiet=True, debug=_debug)
+                else fail("Nothing to play yet.")
+            ),
+            "generate_preview": lambda args: _generate_song(preview=True),
+            "generate_full_song": lambda args: _generate_song(preview=False),
+            "find_voices": lambda args: (
+                lambda voices, from_api: ok(
+                    source="gemini" if from_api else "fallback",
+                    voices=[
+                        {
+                            k: v
+                            for k, v in vars(opt).items()
+                            if k in {"id", "label", "description"}
+                        }
+                        for opt in voices[: args.limit]
+                    ],
+                )
+            )(*list_voices(client, args.query, debug=_debug)),
+            "change_voice": lambda args: _set_voice_from_tool(args.voice, args.style),
+        },
+        debug=_debug,
+    )
+
     console.print(
         Panel.fit(
             "[bold]ditty[/bold] — personal songs from a conversation\n"
@@ -691,99 +857,8 @@ def run_session(
             continue
 
         if lowered in {"/preview", "/full"}:
-            try:
-                ready = _ensure_brief_ready(brief)
-            except typer.BadParameter as exc:
-                console.print(f"[red]{exc}[/red]")
-                continue
-
             preview = lowered == "/preview"
-            label = "preview clip" if preview else "full song"
-            price = config.CLIP_PRICE if preview else config.FULL_PRICE
-
-            if session_dir is None:
-                session_dir = new_session_dir(config.OUTPUT_DIR, slug=ready.slug())
-            _autosave(force=True)
-
-            console.print(
-                f"[cyan]Generating {label}[/cyan] with "
-                f"{'Lyria clip' if preview else 'Lyria Pro'} "
-                f"(~${price:.2f})…"
-            )
-            try:
-                with console.status(f"[cyan]Calling Lyria for {label}…[/cyan]"):
-                    result = generate(client, ready, session_dir, preview=preview)
-            except LyriaBlockedError as exc:
-                console.print(f"[red]Generation blocked:[/red] {exc}")
-                console.print(
-                    "[yellow]Feeding the refusal back to the song coach "
-                    "to revise lyrics/style (keeping personal names & places)…[/yellow]"
-                )
-                with console.status(
-                    f"[cyan]Revising brief after Lyria block…[/cyan] "
-                    f"[dim]({coach.model})[/dim]"
-                ):
-                    turn = coach.revise_after_lyria_block(
-                        error=str(exc), prompt=exc.prompt
-                    )
-                brief = _apply_coach_turn(
-                    turn, brief=brief, coach=coach, cost=cost, debug=debug
-                )
-                _autosave(force=True)
-                _say(turn.display_text)
-
-                if brief is None or not brief.is_ready():
-                    console.print(
-                        "[yellow]Brief needs another chat pass before retrying.[/yellow]"
-                    )
-                    continue
-
-                console.print(
-                    f"[cyan]Retrying {label}[/cyan] with the revised brief "
-                    f"(~${price:.2f})…"
-                )
-                try:
-                    with console.status(
-                        f"[cyan]Calling Lyria for {label} (retry)…[/cyan]"
-                    ):
-                        result = generate(
-                            client, brief, session_dir, preview=preview
-                        )
-                except LyriaBlockedError as retry_exc:
-                    console.print(f"[red]Still blocked:[/red] {retry_exc}")
-                    console.print(
-                        "[yellow]Coach will revise once more — "
-                        "then you can /preview when ready.[/yellow]"
-                    )
-                    with console.status(
-                        f"[cyan]Second revision after Lyria block…[/cyan] "
-                        f"[dim]({coach.model})[/dim]"
-                    ):
-                        turn = coach.revise_after_lyria_block(
-                            error=str(retry_exc), prompt=retry_exc.prompt
-                        )
-                    brief = _apply_coach_turn(
-                        turn, brief=brief, coach=coach, cost=cost, debug=debug
-                    )
-                    _autosave(force=True)
-                    _say(turn.display_text)
-                    console.print(
-                        "[dim]Run /preview or /full again when you're happy "
-                        "with the revised brief.[/dim]"
-                    )
-                    continue
-                except Exception as retry_exc:
-                    console.print(f"[red]Retry failed:[/red] {retry_exc}")
-                    continue
-            except Exception as exc:
-                console.print(f"[red]Generation failed:[/red] {exc}")
-                continue
-
-            _say(f"Your {label} is ready. Here it is.")
-            last_audio = _finish_generation(
-                result, cost=cost, coach=coach, preview=preview
-            )
-            _autosave(force=True)
+            _generate_song(preview=preview)
             continue
 
         if user.startswith("/"):
@@ -795,7 +870,7 @@ def run_session(
         with console.status(
             f"[cyan]Thinking…[/cyan] [dim]({coach.model})[/dim]"
         ):
-            turn = coach.send(user)
+            turn = coach.send(user, tools=tool_runner)
         brief = _apply_coach_turn(
             turn, brief=brief, coach=coach, cost=cost, debug=debug
         )
