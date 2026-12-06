@@ -57,6 +57,7 @@ class DiscoveryProgress(BaseModel):
 class CostSnapshot(BaseModel):
     chat_usd: float = 0.0
     music_usd: float = 0.0
+    voice_usd: float = 0.0
     chat_turns: int = 0
     clip_gens: int = 0
     full_gens: int = 0
@@ -68,6 +69,7 @@ class CostSnapshot(BaseModel):
         return cls(
             chat_usd=cost.chat_usd,
             music_usd=cost.music_usd,
+            voice_usd=cost.voice_usd,
             chat_turns=cost.chat_turns,
             clip_gens=cost.clip_gens,
             full_gens=cost.full_gens,
@@ -79,6 +81,7 @@ class CostSnapshot(BaseModel):
         return SessionCost(
             chat_usd=self.chat_usd,
             music_usd=self.music_usd,
+            voice_usd=self.voice_usd,
             chat_turns=self.chat_turns,
             clip_gens=self.clip_gens,
             full_gens=self.full_gens,

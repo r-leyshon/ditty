@@ -3,9 +3,9 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -14,11 +14,20 @@ from google.genai import types
 from ditty import config
 from ditty.brief import SongBrief, SubjectType
 from ditty.cost import SessionCost
-from ditty.prompts import SYSTEM_PROMPT
+from ditty.prompts import SYSTEM_PROMPT, VOICE_ADDENDUM
 from ditty.session import (
     DISCOVERY_TOTAL,
     DiscoveryProgress,
 )
+from ditty.tools import gemini_tool
+
+class ToolRunnerProtocol(Protocol):
+    def begin_turn(self) -> None: ...
+
+    def run(
+        self, name: str, raw_args: Mapping[str, Any] | None, brief: SongBrief | None
+    ) -> Any: ...
+
 
 _BRIEF_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 _PROGRESS_FENCE = re.compile(
@@ -55,6 +64,18 @@ def _strip_fences(text: str) -> str:
     cleaned = _BRIEF_FENCE.sub("", text)
     cleaned = _PROGRESS_FENCE.sub("", cleaned)
     return cleaned.strip()
+
+
+def _response_text(response) -> str:
+    candidates = getattr(response, "candidates", None) or []
+    content = getattr(candidates[0], "content", None) if candidates else None
+    parts = getattr(content, "parts", None) or []
+    texts: list[str] = []
+    for part in parts:
+        text = getattr(part, "text", None)
+        if text:
+            texts.append(text)
+    return "".join(texts).strip()
 
 
 def extract_brief(text: str) -> SongBrief | None:
@@ -153,6 +174,7 @@ class SongCoach:
         self.history: list[types.Content] = []
         self.model = config.CHAT_MODEL
         self.progress = DiscoveryProgress()
+        self.voice = False
 
     def start(self) -> ChatTurn:
         # One real Gemini round-trip: canned user cue → model greeting.
@@ -225,23 +247,33 @@ class SongCoach:
             "copyrighted titles, major franchises/games/brands) with minimal "
             "wording changes. KEEP personal names, places, schools, and local "
             "kids' team nicknames. Emit a full updated JSON brief plus a short "
-            "note of what you changed."
+            "note of what you changed. Do not ask for permission to retry — "
+            "the CLI is already retrying."
         )
         return self.send(message)
 
-    def send(self, user_text: str) -> ChatTurn:
+    def send(
+        self, user_text: str, tools: ToolRunnerProtocol | None = None
+    ) -> ChatTurn:
+        start = len(self.history)
         self.history.append(
             types.Content(role="user", parts=[types.Part.from_text(text=user_text)])
         )
 
+        try:
+            if tools is None:
+                return self._send_plain()
+            return self._send_with_tools(tools)
+        except BaseException:
+            del self.history[start:]
+            raise
+
+    def _send_plain(self) -> ChatTurn:
         t0 = time.perf_counter()
         response = self._generate(self.history)
         elapsed = time.perf_counter() - t0
 
-        raw = (response.text or "").strip()
-        if not raw:
-            raw = "(No response from the model — try again.)"
-
+        raw = _response_text(response) or "(No response from the model — try again.)"
         self.history.append(
             types.Content(role="model", parts=[types.Part.from_text(text=raw)])
         )
@@ -257,6 +289,109 @@ class SongCoach:
             f"tokens in={inp} out={out} thinking={thoughts} cost=${cost_usd:.4f}"
         )
 
+        return self._turn_from_text(raw, elapsed, cost_usd, inp, out, thoughts)
+
+    def _send_with_tools(self, tools: ToolRunnerProtocol) -> ChatTurn:
+        tools.begin_turn()
+        t0 = time.perf_counter()
+        texts: list[str] = []
+        tool_names: list[str] = []
+        inp = out = thoughts = 0
+        cost_usd = 0.0
+        final_raw = ""
+        final_text = ""
+        final_brief: SongBrief | None = None
+
+        for round_no in range(5):
+            response = self._generate(
+                self.history,
+                tools=True,
+                may_call=round_no < 4,
+            )
+            r_inp, r_out, r_thoughts = _usage_breakdown(response)
+            inp += r_inp
+            out += r_out
+            thoughts += r_thoughts
+            if r_inp or r_out or r_thoughts:
+                cost_usd += self.cost.add_chat_usage(r_inp, r_out + r_thoughts)
+
+            candidates = getattr(response, "candidates", None) or []
+            content = getattr(candidates[0], "content", None) if candidates else None
+            if content is not None:
+                self.history.append(content)
+
+            raw = _response_text(response)
+            if raw:
+                texts.append(raw)
+                final_raw = raw
+                final_brief = extract_brief(raw) or final_brief
+                final_text = _strip_fences(raw) or raw
+
+            calls = list(getattr(response, "function_calls", None) or [])
+            if not calls:
+                break
+
+            parts: list[types.Part] = []
+            for call in calls:
+                tool_names.append(call.name)
+                self.debug(f"tool call: {call.name}({dict(call.args or {})})")
+                result = tools.run(call.name, call.args, final_brief)
+                parts.append(
+                    types.Part.from_function_response(name=call.name, response=result)
+                )
+            self.history.append(types.Content(role="user", parts=parts))
+
+        elapsed = time.perf_counter() - t0
+        raw = final_raw or "(No response from the model — try again.)"
+        display = final_text or raw
+
+        if final_brief is not None:
+            brief = final_brief
+        else:
+            brief = extract_brief(raw)
+
+        progress = extract_progress(raw)
+        if progress is not None:
+            self.progress = progress
+        elif brief is not None and brief.is_ready():
+            self.progress = DiscoveryProgress(
+                answered=DISCOVERY_TOTAL,
+                total=DISCOVERY_TOTAL,
+                filled=["subject", "anecdotes", "setting", "genre", "vocal"],
+                intent=self.progress.intent or brief.title,
+                phase="iterating" if self.progress.phase == "iterating" else "draft_ready",
+            ).clamp()
+
+        if display == "(No response from the model — try again.)" and texts:
+            display = "\n\n".join(_strip_fences(text) or text for text in texts)
+
+        self.debug(
+            f"ok model={self.model} elapsed={elapsed:.2f}s "
+            f"tokens in={inp} out={out} thinking={thoughts} cost=${cost_usd:.4f}"
+            + (f" tools={tool_names}" if tool_names else "")
+        )
+
+        return ChatTurn(
+            display_text=display,
+            brief=brief,
+            cost_usd=cost_usd,
+            progress=self.progress,
+            elapsed_s=elapsed,
+            model=self.model,
+            input_tokens=inp,
+            output_tokens=out,
+            thinking_tokens=thoughts,
+        )
+
+    def _turn_from_text(
+        self,
+        raw: str,
+        elapsed: float,
+        cost_usd: float,
+        inp: int,
+        out: int,
+        thoughts: int,
+    ) -> ChatTurn:
         brief = extract_brief(raw)
         progress = extract_progress(raw)
         if progress is not None:
@@ -271,7 +406,6 @@ class SongCoach:
             ).clamp()
 
         display = _strip_fences(raw) or raw
-
         return ChatTurn(
             display_text=display,
             brief=brief,
@@ -284,7 +418,13 @@ class SongCoach:
             thinking_tokens=thoughts,
         )
 
-    def _generate(self, contents: list[types.Content]):
+    def _generate(
+        self,
+        contents: list[types.Content],
+        *,
+        tools: bool = False,
+        may_call: bool = True,
+    ):
         models = [self.model]
         if config.CHAT_FALLBACK_MODEL and config.CHAT_FALLBACK_MODEL not in models:
             models.append(config.CHAT_FALLBACK_MODEL)
@@ -301,8 +441,13 @@ class SongCoach:
                         model=model,
                         contents=contents,
                         config=types.GenerateContentConfig(
-                            system_instruction=SYSTEM_PROMPT,
+                            system_instruction=(
+                                SYSTEM_PROMPT + VOICE_ADDENDUM
+                                if self.voice
+                                else SYSTEM_PROMPT
+                            ),
                             temperature=0.9,
+                            **self._tool_config(tools, may_call),
                         ),
                     )
                     if model != self.model:
@@ -330,3 +475,22 @@ class SongCoach:
 
         assert last_exc is not None
         raise last_exc
+
+    @staticmethod
+    def _tool_config(tools: bool, may_call: bool) -> dict[str, Any]:
+        if not tools:
+            return {}
+        mode = (
+            types.FunctionCallingConfigMode.AUTO
+            if may_call
+            else types.FunctionCallingConfigMode.NONE
+        )
+        return {
+            "tools": [gemini_tool()],
+            "tool_config": types.ToolConfig(
+                function_calling_config=types.FunctionCallingConfig(mode=mode)
+            ),
+            "automatic_function_calling": types.AutomaticFunctionCallingConfig(
+                disable=True
+            ),
+        }
