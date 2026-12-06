@@ -14,7 +14,7 @@ from google.genai import types
 from ditty import config
 from ditty.brief import SongBrief, SubjectType
 from ditty.cost import SessionCost
-from ditty.prompts import SYSTEM_PROMPT
+from ditty.prompts import SYSTEM_PROMPT, VOICE_ADDENDUM
 from ditty.session import (
     DISCOVERY_TOTAL,
     DiscoveryProgress,
@@ -153,6 +153,7 @@ class SongCoach:
         self.history: list[types.Content] = []
         self.model = config.CHAT_MODEL
         self.progress = DiscoveryProgress()
+        self.voice = False
 
     def start(self) -> ChatTurn:
         # One real Gemini round-trip: canned user cue → model greeting.
@@ -301,7 +302,11 @@ class SongCoach:
                         model=model,
                         contents=contents,
                         config=types.GenerateContentConfig(
-                            system_instruction=SYSTEM_PROMPT,
+                            system_instruction=(
+                                SYSTEM_PROMPT + VOICE_ADDENDUM
+                                if self.voice
+                                else SYSTEM_PROMPT
+                            ),
                             temperature=0.9,
                         ),
                     )

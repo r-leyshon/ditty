@@ -9,6 +9,7 @@ from ditty import config
 class SessionCost:
     chat_usd: float = 0.0
     music_usd: float = 0.0
+    voice_usd: float = 0.0
     chat_turns: int = 0
     clip_gens: int = 0
     full_gens: int = 0
@@ -18,7 +19,7 @@ class SessionCost:
 
     @property
     def total_usd(self) -> float:
-        return self.chat_usd + self.music_usd
+        return self.chat_usd + self.music_usd + self.voice_usd
 
     def add_chat_usage(self, input_tokens: int, output_tokens: int) -> float:
         cost = (
@@ -30,6 +31,24 @@ class SessionCost:
         self.input_tokens += input_tokens
         self.output_tokens += output_tokens
         self._events.append(f"chat +${cost:.4f} ({input_tokens}+{output_tokens} tok)")
+        return cost
+
+    def add_stt_usage(self, input_tokens: int, output_tokens: int) -> float:
+        cost = (
+            input_tokens / 1_000_000 * config.CHAT_INPUT_PER_MTOK
+            + output_tokens / 1_000_000 * config.CHAT_OUTPUT_PER_MTOK
+        )
+        self.voice_usd += cost
+        self._events.append(f"transcribe +${cost:.4f}")
+        return cost
+
+    def add_tts_usage(self, input_tokens: int, output_tokens: int) -> float:
+        cost = (
+            input_tokens / 1_000_000 * config.TTS_INPUT_PER_MTOK
+            + output_tokens / 1_000_000 * config.TTS_OUTPUT_PER_MTOK
+        )
+        self.voice_usd += cost
+        self._events.append(f"speak +${cost:.4f}")
         return cost
 
     def add_clip(self) -> float:
@@ -45,9 +64,10 @@ class SessionCost:
         return config.FULL_PRICE
 
     def summary_line(self) -> str:
+        voice = f" · voice ${self.voice_usd:.4f}" if self.voice_usd else ""
         return (
             f"Session: ${self.total_usd:.4f} "
-            f"(chat ${self.chat_usd:.4f} · music ${self.music_usd:.2f})"
+            f"(chat ${self.chat_usd:.4f} · music ${self.music_usd:.2f}{voice})"
         )
 
     def detail(self) -> str:
@@ -57,5 +77,6 @@ class SessionCost:
             f"({self.input_tokens:,} in / {self.output_tokens:,} out tokens)",
             f"  Previews:   {self.clip_gens} × ${config.CLIP_PRICE:.2f}",
             f"  Full songs: {self.full_gens} × ${config.FULL_PRICE:.2f}",
+            f"  Voice:      ${self.voice_usd:.4f} (transcription + speech)",
         ]
         return "\n".join(lines)
