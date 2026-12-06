@@ -505,6 +505,7 @@ def run_session(
             session_dir = new_session_dir(config.OUTPUT_DIR, slug=ready.slug())
         _autosave(force=True)
 
+        console.print(f"[dim]Ditty: I’m generating your {label} now.[/dim]")
         _say(f"Okay — I’m generating your {label} now.")
         console.print(
             f"[cyan]Generating {label}[/cyan] with "

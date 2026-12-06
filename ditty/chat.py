@@ -247,7 +247,8 @@ class SongCoach:
             "copyrighted titles, major franchises/games/brands) with minimal "
             "wording changes. KEEP personal names, places, schools, and local "
             "kids' team nicknames. Emit a full updated JSON brief plus a short "
-            "note of what you changed."
+            "note of what you changed. Do not ask for permission to retry — "
+            "the CLI is already retrying."
         )
         return self.send(message)
 
