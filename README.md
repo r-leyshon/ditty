@@ -42,6 +42,33 @@ sequenceDiagram
   Full-->>You: full song
 ```
 
+### Speech mode
+
+```mermaid
+sequenceDiagram
+  actor You
+  participant Mic as push-to-talk recorder
+  participant Coach as gemini-3.6-flash
+  participant TTS as gemini-3.8-flash-lite-tts
+  participant Clip as Lyria
+
+  You->>Mic: press Enter to start/stop
+  Mic-->>Coach: transcribed speech
+  Coach-->>You: reply + offer to generate music
+
+  opt You say yes to a preview or full song
+    Coach->>Clip: generate preview/full
+    Clip-->>You: audio preview or song
+  end
+
+  Coach->>TTS: spoken reply or generation intro
+  TTS-->>You: spoken audio
+```
+
+Voice mode is always opt-in. It adds transcription and speech cost, but it lets
+you talk to Ditty and hear it speak back, including a short spoken intro before
+new generations.
+
 ## Setup
 
 Requires Python 3.12+ and a Gemini API key on a **paid** billing tier. Chat may work on free tier; **Lyria has 0 free-tier quota** — without billing, `/preview` / `/full` return 429.
