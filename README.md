@@ -91,7 +91,31 @@ During discovery you’ll see **First pass: N/5** as topics fill in (subject, an
 | `/full` | Full Lyria Pro song (**$0.08**) |
 | `/play` | Replay the last audio (`afplay` on macOS) |
 | `/cost` | Session spend so far |
+| `/voice` | Toggle voice mode on/off |
+| `/change-voice [name] ["style"]` | Pick the voice ditty speaks with (lists voices from the Gemini voice library) |
 | `/quit` | Exit |
+
+### Voice mode
+
+Talk to ditty instead of typing, and hear its replies instead of reading them:
+
+```bash
+uv run ditty --voice     # or type /voice mid-session
+```
+
+Voice mode is always opt-in (it adds transcription and speech cost), so a plain `uv run ditty` starts in text mode.
+
+- Press **Enter** on an empty `you>` line to start recording, and **Enter** again to stop. Typing still works.
+- Your speech is transcribed by `gemini-3.6-flash`, and the reply is spoken by `gemini-3.8-flash-lite-tts`. Both use the same `GEMINI_API_KEY`. Lyrics and the brief stay on screen and aren't read out.
+- Say **"preview"**, **"full song"**, **"play it"**, **"show lyrics"**, **"change voice"**, **"stop voice"** or **"bye"** instead of typing the slash commands.
+- **Ctrl+C** while ditty is talking skips the rest of the reply.
+- macOS asks for microphone access the first time. If recording fails, allow your terminal under System Settings → Privacy & Security → Microphone.
+- Recording runs in a short-lived helper process (`ditty/recorder.py`). The macOS audio driver sometimes hangs when a stream is closed; because the helper is separate, ditty can kill it and carry on instead of freezing.
+- Trouble? Run `uv run ditty --voice --debug` to log the audio devices, mic start and stop timings, transcription and speech requests (model, latency, tokens, cost), and playback.
+
+`/change-voice` fetches voices from the Gemini voice library (`client.voices.list()`). You can filter by text (`British`, `warm`) or language code (`en-GB`), pick by number or name, add an optional delivery style (`calm and slow`, `warm and playful`), and hear a sample before keeping it. Shortcut: `/change-voice Puck "warm and playful"`. Your chosen voice and style are remembered across sessions in `~/.config/ditty/settings.json` (set `DITTY_CONFIG_DIR` to move it), so every new session and every worktree starts with them. `DITTY_OUTPUT_DIR` moves the `output/` sessions folder.
+
+Tests: `uv run python -m unittest discover -s tests -v` (uses a fake microphone, no API key needed).
 
 If Lyria refuses a prompt (`prohibited_content`), ditty feeds the opaque error + prompt back into the coach, revises the brief (keeping personal names/places), and retries once automatically.
 
@@ -104,6 +128,7 @@ Approximate paid-tier rates baked into the session total:
 - Chat (`gemini-3.6-flash`, fallback `gemini-3.8-flash`): usage tokens × published Flash prices
 - Preview (`lyria-3-clip-preview`): **$0.04** each
 - Full (`lyria-3-pro-preview`): **$0.08** each
+- Voice mode: transcription at Flash token rates, plus speech (`gemini-3.8-flash-lite-tts`) at about $0.0015 per 10 seconds of audio
 
 The status line after each turn shows `Session: $X (chat $Y · music $Z)`.
 
